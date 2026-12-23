@@ -1,4 +1,4 @@
-from typing import Iterable, Tuple, Optional, Dict
+from typing import Callable, Iterable, Tuple, Optional, Dict
 from itertools import chain
 import json
 from pathlib import Path
@@ -7,9 +7,11 @@ import re
 
 import click
 from lxml import etree
-from PyPDF2 import PdfFileReader, PdfFileWriter
+from pypdf import PdfReader, PdfWriter
 import pycountry
 import requests
+
+from cstug_to_dmlcz.pdf import extract_pages
 
 
 NAMESPACES = dict()
@@ -70,7 +72,16 @@ class JournalIssue:
             article_number = '#{}'.format(article_number)
             article_directory = output_dir / article_number
             article.write_xml(article_directory)
-            article.write_pdf(article_directory, input_pdf, self.page_offset, self.first_page_number)
+            article.write_pdf(article_directory, input_pdf, self.page_offset, self.first_page_number, self._page_url)
+
+    def _page_url(self, page_index: int) -> Optional[str]:
+        """Return the URL of the article on a physical page of the PDF (numbered from zero), or None."""
+        page_number = page_index - self.page_offset + self.first_page_number
+        for article in self.articles:
+            first_page, last_page = article.pages
+            if first_page <= page_number <= last_page and article.doi is not None:
+                return 'https://doi.org/{}'.format(article.doi)
+        return None
 
     def __repr__(self):
         return '\n'.join(
@@ -157,15 +168,10 @@ class JournalArticle:
         output_dir.mkdir(exist_ok=True)
         write_xml(output_dir / 'references.xml', document)
 
-    def write_pdf(self, output_dir: Path, input_pdf: PdfFileReader, page_offset: int, first_page_number: int):
-        output_pdf = PdfFileWriter()
-
-        first_page, last_page = self.pages
-        for page_number in range(first_page, last_page + 1):
-            page_number += page_offset
-            page_number -= first_page_number
-            page = input_pdf.getPage(page_number)
-            output_pdf.addPage(page)
+    def write_pdf(self, output_dir: Path, input_pdf: PdfReader, page_offset: int, first_page_number: int,
+                  page_url: Callable[[int], Optional[str]]):
+        first_page, last_page = (page_number + page_offset - first_page_number for page_number in self.pages)
+        output_pdf = extract_pages(input_pdf, first_page, last_page, page_url)
 
         output_dir.mkdir(exist_ok=True)
         write_pdf(output_dir / 'source.pdf', output_pdf)
@@ -485,12 +491,12 @@ def write_xml(filename: Path, tree: etree.ElementTree):
         tree.write(f, xml_declaration=True, encoding='utf-8', pretty_print=True)
 
 
-def read_pdf(filename: Path) -> PdfFileReader:
-    reader = PdfFileReader(str(filename), strict=False)
+def read_pdf(filename: Path) -> PdfReader:
+    reader = PdfReader(str(filename), strict=False)
     return reader
 
 
-def write_pdf(filename: Path, pdf: PdfFileWriter):
+def write_pdf(filename: Path, pdf: PdfWriter):
     with filename.open('wb') as f:
         pdf.write(f)
 
