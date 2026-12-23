@@ -1,4 +1,4 @@
-from typing import Iterable, Tuple, Optional, Dict
+from typing import Callable, Iterable, Tuple, Optional, Dict
 from itertools import chain
 import json
 from pathlib import Path
@@ -7,9 +7,11 @@ import re
 
 import click
 from lxml import etree
-from PyPDF2 import PdfFileReader, PdfFileWriter
+from pypdf import PdfReader, PdfWriter
 import pycountry
 import requests
+
+from .pdf import extract_pages
 
 
 NAMESPACES = dict()
@@ -70,7 +72,16 @@ class JournalIssue:
             article_number = '#{}'.format(article_number)
             article_directory = output_dir / article_number
             article.write_xml(article_directory)
-            article.write_pdf(article_directory, input_pdf, self.page_offset, self.first_page_number)
+            article.write_pdf(article_directory, input_pdf, self.page_offset, self.first_page_number, self._page_url)
+
+    def _page_url(self, page_index: int) -> Optional[str]:
+        """Return the URL of the article on a physical page of the PDF (numbered from zero), or None."""
+        page_number = page_index - self.page_offset + self.first_page_number
+        for article in self.articles:
+            first_page, last_page = article.pages
+            if first_page <= page_number <= last_page and article.doi is not None:
+                return 'https://doi.org/{}'.format(article.doi)
+        return None
 
     def __repr__(self):
         return '\n'.join(
@@ -146,10 +157,11 @@ class JournalArticle:
             reference = etree.SubElement(references, 'reference', id=str(refid))
             etree.SubElement(reference, 'prefix').text = prefix
             etree.SubElement(reference, 'title').text = title
-            authors = etree.SubElement(reference, 'authors')
-            for first_name, last_name in author_names:
-                author = '{}, {}'.format(last_name, first_name) if first_name else last_name
-                etree.SubElement(authors, 'author').text = author
+            if author_names:  # The schema does not allow an empty element authors
+                authors = etree.SubElement(reference, 'authors')
+                for first_name, last_name in author_names:
+                    author = '{}, {}'.format(last_name, first_name) if first_name else last_name
+                    etree.SubElement(authors, 'author').text = author
             for optional_element_name, optional_element_text in sorted(optionals.items()):
                 etree.SubElement(reference, optional_element_name).text = optional_element_text
             etree.SubElement(reference, 'suffix').text = suffix
@@ -157,15 +169,10 @@ class JournalArticle:
         output_dir.mkdir(exist_ok=True)
         write_xml(output_dir / 'references.xml', document)
 
-    def write_pdf(self, output_dir: Path, input_pdf: PdfFileReader, page_offset: int, first_page_number: int):
-        output_pdf = PdfFileWriter()
-
-        first_page, last_page = self.pages
-        for page_number in range(first_page, last_page + 1):
-            page_number += page_offset
-            page_number -= first_page_number
-            page = input_pdf.getPage(page_number)
-            output_pdf.addPage(page)
+    def write_pdf(self, output_dir: Path, input_pdf: PdfReader, page_offset: int, first_page_number: int,
+                  page_url: Callable[[int], Optional[str]]):
+        first_page, last_page = (page_number + page_offset - first_page_number for page_number in self.pages)
+        output_pdf = extract_pages(input_pdf, first_page, last_page, page_url)
 
         output_dir.mkdir(exist_ok=True)
         write_pdf(output_dir / 'source.pdf', output_pdf)
@@ -254,7 +261,7 @@ class JournalArticle:
                 doi, = dois
                 doi = get_text(doi)
                 title = 'TODO: Doplnit!'
-                optionals['URL'] = 'https://dx.doi.org/{}'.format(doi)
+                optionals['doi'] = doi
                 suffix = 'TODO: Doplnit!'
 
                 resolved_doi = resolve_doi(doi)
@@ -264,19 +271,15 @@ class JournalArticle:
                 elif 'title' in resolved_doi:
                     title = resolved_doi['title']
 
-                if 'author' in resolved_doi and resolved_doi['author']:
-                    if 'given' in resolved_doi['author'][0] and 'family' in resolved_doi['author'][0]:
-                        first_name = resolved_doi['author'][0]['given']
-                        last_name = resolved_doi['author'][0]['family']
-                        author_names.append((first_name, last_name))
-                    elif 'name' in resolved_doi['author'][0]:
-                        name = resolved_doi['author'][0]['name']
-                        author_names.append((None, name))
-                    elif 'family' in resolved_doi['author'][0]:
-                        name = resolved_doi['author'][0]['family']
-                        author_names.append((None, name))
+                for resolved_author in resolved_doi.get('author', []):
+                    if 'given' in resolved_author and 'family' in resolved_author:
+                        author_names.append((resolved_author['given'], resolved_author['family']))
+                    elif 'name' in resolved_author:
+                        author_names.append((None, resolved_author['name']))
+                    elif 'family' in resolved_author:
+                        author_names.append((None, resolved_author['family']))
                     else:
-                        assert False, resolved_doi['author'][0]
+                        assert False, resolved_author
 
                 def find_optional_in_json(input_address: Iterable[str], output_element_name: str) -> None:
                     element = resolved_doi
@@ -292,7 +295,12 @@ class JournalArticle:
                         return
                     optionals[output_element_name] = str(element)
 
+                if resolved_doi.get('type') in ('paper-conference', 'chapter', 'entry', 'entry-encyclopedia'):
+                    find_optional_in_json(['container-title', 0], 'booktitle')
+                else:
+                    find_optional_in_json(['container-title', 0], 'journal')
                 find_optional_in_json(['publisher'], 'publisher')
+                find_optional_in_json(['issued', 'date-parts', 0, 0], 'year')
                 find_optional_in_json(['published-print', 'date-parts', 0, 0], 'year')
                 find_optional_in_json(['issue'], 'number')
                 find_optional_in_json(['volume'], 'volume')
@@ -312,7 +320,8 @@ class JournalArticle:
                         element, *_ = elements
                         optionals[output_element_name] = get_text(element)
 
-                find_optional_in_xml('journal_title', 'booktitle')
+                find_optional_in_xml('journal_title', 'journal')
+                find_optional_in_xml('volume_title', 'booktitle')
                 find_optional_in_xml('volume', 'volume')
                 find_optional_in_xml('issue', 'number')
                 find_optional_in_xml('cYear', 'year')
@@ -321,6 +330,11 @@ class JournalArticle:
                 find_optional_in_xml('isbn', 'ISBN')
                 find_optional_in_xml('issn', 'ISSN')
                 find_optional_in_xml('url', 'URL')
+                find_optional_in_xml('first_page', 'pages')
+                if 'pages' in optionals:
+                    last_pages = list(xpath(reference, './/last_page'))
+                    if last_pages:
+                        optionals['pages'] = '{}-{}'.format(optionals['pages'], get_text(last_pages[0]))
             elif unstructured_citations:
                 unstructured_citation, = unstructured_citations
                 title = 'TODO: Doplnit!'
@@ -328,6 +342,14 @@ class JournalArticle:
             else:
                 message = 'Reference {} contains neither DOI, article title, nor unstructured citation'
                 raise ValueError(message.format(refid))
+            if 'year' in optionals:
+                years = re.findall(r'\d{4}', optionals['year'])  # e.g. "2024–2026"
+                if years:
+                    optionals['year'] = years[0]
+                else:
+                    del optionals['year']
+            if 'pages' in optionals:
+                optionals['pages'] = re.sub(r'\s*[\u2010-\u2015-]+\s*', '-', optionals['pages'])
             reference = (refid, prefix, title, author_names, suffix, optionals)
             self.references.append(reference)
 
@@ -485,12 +507,12 @@ def write_xml(filename: Path, tree: etree.ElementTree):
         tree.write(f, xml_declaration=True, encoding='utf-8', pretty_print=True)
 
 
-def read_pdf(filename: Path) -> PdfFileReader:
-    reader = PdfFileReader(str(filename), strict=False)
+def read_pdf(filename: Path) -> PdfReader:
+    reader = PdfReader(str(filename), strict=False)
     return reader
 
 
-def write_pdf(filename: Path, pdf: PdfFileWriter):
+def write_pdf(filename: Path, pdf: PdfWriter):
     with filename.open('wb') as f:
         pdf.write(f)
 
